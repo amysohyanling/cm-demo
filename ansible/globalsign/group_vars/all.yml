@@ -1,0 +1,36 @@
+---
+# GlobalSign Atlas ACME (replaces the Atlas REST / HVCA login flow).
+# Pattern follows yukshimizu/managing-certificate-lifecycle-acme, with
+# Let's Encrypt swapped for GlobalSign and External Account Binding added.
+# In AAP, store secrets as Credentials / survey vars. Do not commit real values.
+
+# GlobalSign publishes this ACME directory (EMEA). Confirm with your Atlas account
+# if GlobalSign gives you a different regional URL.
+acme_directory: "https://emea.acme.atlas.globalsign.com/directory"
+acme_email: "admin@example.com"
+
+# Atlas API credential = EAB key id (kid). MAC key is shown once when you click
+# "Request an ACME MAC" on that credential in the Atlas portal.
+globalsign_eab_kid: "{{ lookup('env', 'GLOBALSIGN_EAB_KID') }}"
+globalsign_eab_mac_key: "{{ lookup('env', 'GLOBALSIGN_EAB_MAC_KEY') }}"
+
+# ACME account key (created by the playbook on first run; keep it for renewals)
+acme_account_key: "{{ playbook_dir }}/files/acme-account.key"
+
+# Certificate identity
+cert_common_name: "app.example.com"
+cert_organization: "Example Org"
+cert_organizational_unit: "Dev"
+cert_country: "SG"
+cert_dns_names:
+  - "app.example.com"
+
+# Public Route 53 zone that contains cert_common_name (DNS-01 challenge)
+dns_zone: "example.com"
+
+# Renew when fewer than this many days remain
+cert_remaining_days: 30
+
+# Written for ansible/f5/group_vars/all.yml
+cert_output_dir: "{{ playbook_dir }}/files/{{ cert_common_name }}"
+cert_basename: "{{ cert_common_name }}"

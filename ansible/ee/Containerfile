@@ -1,0 +1,12 @@
+# Built on the AAP host from Hub's ee-supported-rhel9, then registered as:
+#   Name:  Cert Management EE
+#   Image: localhost/cert-mgmt-ee:latest
+#   Pull:  Never
+FROM localhost:8444/ee-supported-rhel9:latest
+USER root
+RUN ansible-galaxy collection install \
+      community.crypto \
+      f5networks.f5_modules \
+      -p /usr/share/ansible/collections \
+    && chmod -R a+rX /usr/share/ansible/collections
+USER 1000

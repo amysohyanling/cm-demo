@@ -1,0 +1,131 @@
+---
+# Install a signed TLS cert + private key onto F5 BIG-IP,
+# create/update client-ssl profiles, and attach them to virtual servers.
+#
+# Typical flow with your other playbooks:
+#   1) globalsign/issue-certificate.yml   -> produces .key / .crt / .fullchain.crt
+#   2) f5/install-signed-cert.yml         -> uploads and attaches on F5
+#
+# Requirements:
+#   - Collection: f5networks.f5_modules
+#   - Cert files already issued (GlobalSign)
+#   - Existing (or create) virtual servers for the 2 pools
+#
+# Example:
+#   ansible-playbook install-signed-cert.yml \
+#     -e f5_host=10.0.0.50 \
+#     -e f5_user=admin \
+#     -e f5_password=secret \
+#     -e cert_key_path=/path/to/app.example.com.key \
+#     -e cert_crt_path=/path/to/app.example.com.crt \
+#     -e cert_chain_path=/path/to/app.example.com.fullchain.crt
+
+- name: Install signed certificate on F5 for HTTPS virtual servers
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    provider:
+      server: "{{ f5_host }}"
+      user: "{{ f5_user }}"
+      password: "{{ f5_password }}"
+      validate_certs: "{{ f5_validate_certs | default(false) }}"
+      server_port: "{{ f5_port | default(443) }}"
+
+    # Object name prefix on F5 (usually matches CN)
+    f5_cert_name: "{{ cert_name | default('app.example.com') }}"
+    f5_key_name: "{{ f5_cert_name }}"
+    f5_chain_name: "{{ f5_cert_name }}-chain"
+
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - f5_host is defined and (f5_host | length) > 0
+          - f5_user is defined and (f5_user | length) > 0
+          - f5_password is defined and (f5_password | length) > 0
+          - cert_key_path is defined and (cert_key_path | length) > 0
+          - cert_crt_path is defined and (cert_crt_path | length) > 0
+          - f5_ssl_targets is defined and (f5_ssl_targets | length) > 0
+        fail_msg: >-
+          Set F5 connection vars, cert_key_path, cert_crt_path, and f5_ssl_targets.
+
+    - name: Check required certificate files exist
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: "{{ [cert_key_path, cert_crt_path] + ([cert_chain_path] if (cert_chain_path is defined and cert_chain_path | length > 0) else []) }}"
+      register: cert_files
+
+    - name: Fail if any certificate file is missing
+      ansible.builtin.assert:
+        that:
+          - cert_files.results | map(attribute='stat.exists') | min
+        fail_msg: >-
+          Missing cert file(s). Expected key={{ cert_key_path }},
+          crt={{ cert_crt_path }}, chain={{ cert_chain_path | default('n/a') }}
+
+
+    - name: Upload private key to F5
+      f5networks.f5_modules.bigip_ssl_key:
+        provider: "{{ provider }}"
+        name: "{{ f5_key_name }}"
+        partition: "{{ f5_partition | default('Common') }}"
+        content: "{{ lookup('file', cert_key_path) }}"
+        state: present
+      no_log: true
+
+    - name: Upload leaf certificate to F5
+      f5networks.f5_modules.bigip_ssl_certificate:
+        provider: "{{ provider }}"
+        name: "{{ f5_cert_name }}"
+        partition: "{{ f5_partition | default('Common') }}"
+        content: "{{ lookup('file', cert_crt_path) }}"
+        state: present
+
+    - name: Upload certificate chain to F5
+      when: cert_chain_path is defined and (cert_chain_path | length) > 0
+      f5networks.f5_modules.bigip_ssl_certificate:
+        provider: "{{ provider }}"
+        name: "{{ f5_chain_name }}"
+        partition: "{{ f5_partition | default('Common') }}"
+        content: "{{ lookup('file', cert_chain_path) }}"
+        state: present
+
+    - name: Ensure client-ssl profile exists for each target
+      f5networks.f5_modules.bigip_profile_client_ssl:
+        provider: "{{ provider }}"
+        name: "{{ item.ssl_profile }}"
+        partition: "{{ f5_partition | default('Common') }}"
+        cert: "/{{ f5_partition | default('Common') }}/{{ f5_cert_name }}"
+        key: "/{{ f5_partition | default('Common') }}/{{ f5_key_name }}"
+        chain: "{{ ('/' ~ (f5_partition | default('Common')) ~ '/' ~ f5_chain_name) if (cert_chain_path is defined and cert_chain_path | length > 0) else omit }}"
+        state: present
+      loop: "{{ f5_ssl_targets }}"
+      loop_control:
+        label: "{{ item.ssl_profile }}"
+
+    - name: Attach client-ssl profile to each virtual server
+      when: item.virtual_server is defined and (item.virtual_server | length) > 0
+      f5networks.f5_modules.bigip_virtual_server:
+        provider: "{{ provider }}"
+        name: "{{ item.virtual_server }}"
+        partition: "{{ f5_partition | default('Common') }}"
+        pool: "{{ item.pool | default(omit) }}"
+        profiles:
+          - name: http
+          - name: "{{ item.ssl_profile }}"
+            context: clientside
+        state: present
+      loop: "{{ f5_ssl_targets }}"
+      loop_control:
+        label: "{{ item.virtual_server | default('no-vs') }} -> {{ item.ssl_profile }}"
+
+    - name: Summarize F5 cert install
+      ansible.builtin.debug:
+        msg:
+          - "Uploaded key/cert as: {{ f5_cert_name }}"
+          - "Profiles/VSs updated:"
+          - "{{ f5_ssl_targets | map(attribute='ssl_profile') | list }}"
+          - "Virtual servers:"
+          - "{{ f5_ssl_targets | map(attribute='virtual_server') | list }}"

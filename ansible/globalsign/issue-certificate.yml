@@ -1,0 +1,194 @@
+---
+# Issue a TLS certificate from GlobalSign Atlas over ACME.
+#
+# Same shape as obtain_acme_cert.yml in
+# https://github.com/yukshimizu/managing-certificate-lifecycle-acme
+# with Let's Encrypt replaced by GlobalSign:
+#   account key -> acme_account (External Account Binding) -> CSR
+#   -> DNS-01 TXT in Route 53 -> signed cert
+#
+# Prerequisites (gather these before the first run):
+#   1. GlobalSign Atlas account with an API credential
+#   2. ACME MAC key from that credential (shown once; this is the EAB HMAC)
+#   3. Domain in a public Amazon Route 53 hosted zone you can write TXT records to
+#   4. AWS credentials that can change that zone (env or an AAP AWS credential)
+#   5. Execution environment with community.crypto, community.dns, amazon.aws
+#      (see requirements.yml). Python needs cryptography or openssl.
+#   6. For OV/EV products: an identity profile already created in Atlas
+#
+# Example:
+#   ansible-galaxy collection install -r requirements.yml
+#   export AWS_DEFAULT_REGION=ap-southeast-1
+#   export GLOBALSIGN_EAB_KID='your-atlas-api-key'
+#   export GLOBALSIGN_EAB_MAC_KEY='your-one-time-mac-key'
+#   ansible-playbook issue-certificate.yml \
+#     -e cert_common_name=app.example.com \
+#     -e dns_zone=example.com \
+#     -e acme_email=admin@example.com
+
+- name: Issue TLS certificate via GlobalSign Atlas ACME
+  hosts: localhost
+  connection: local
+  gather_facts: true
+
+  vars:
+    acme_directory: "https://emea.acme.atlas.globalsign.com/directory"
+    cert_output_dir: "{{ playbook_dir }}/files/{{ cert_common_name | default('issued') }}"
+    cert_basename: "{{ cert_common_name | default('issued') }}"
+    acme_account_key: "{{ playbook_dir }}/files/acme-account.key"
+    cert_key_path: "{{ cert_output_dir }}/{{ cert_basename }}.key"
+    cert_csr_path: "{{ cert_output_dir }}/{{ cert_basename }}.csr"
+    cert_crt_path: "{{ cert_output_dir }}/{{ cert_basename }}.crt"
+    cert_chain_path: "{{ cert_output_dir }}/{{ cert_basename }}-intermediate.crt"
+    cert_fullchain_path: "{{ cert_output_dir }}/{{ cert_basename }}.fullchain.crt"
+    cert_remaining_days: 30
+
+  tasks:
+    - name: Validate GlobalSign ACME inputs
+      ansible.builtin.assert:
+        that:
+          - cert_common_name is defined and (cert_common_name | length) > 0
+          - dns_zone is defined and (dns_zone | length) > 0
+          - acme_email is defined and (acme_email | length) > 0
+          - globalsign_eab_kid is defined and (globalsign_eab_kid | length) > 0
+          - globalsign_eab_mac_key is defined and (globalsign_eab_mac_key | length) > 0
+          - cert_common_name is match('.*\\.' ~ (dns_zone | regex_escape) ~ '$') or cert_common_name == dns_zone
+        fail_msg: >-
+          Set cert_common_name, dns_zone (Route 53 public zone), acme_email,
+          globalsign_eab_kid (Atlas API key), and globalsign_eab_mac_key
+          (ACME MAC from the Atlas API credential). cert_common_name must be
+          inside dns_zone.
+
+    - name: Ensure certificate directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop:
+        - "{{ playbook_dir }}/files"
+        - "{{ cert_output_dir }}"
+
+    - name: Generate ACME account key
+      community.crypto.openssl_privatekey:
+        path: "{{ acme_account_key }}"
+        type: RSA
+        size: 2048
+        mode: "0600"
+
+    - name: Register ACME account with GlobalSign (External Account Binding)
+      community.crypto.acme_account:
+        account_key_src: "{{ acme_account_key }}"
+        acme_directory: "{{ acme_directory }}"
+        acme_version: 2
+        state: present
+        terms_agreed: true
+        contact:
+          - "mailto:{{ acme_email }}"
+        external_account_binding:
+          alg: HS256
+          kid: "{{ globalsign_eab_kid }}"
+          key: "{{ globalsign_eab_mac_key }}"
+      no_log: true
+
+    - name: Generate certificate private key
+      community.crypto.openssl_privatekey:
+        path: "{{ cert_key_path }}"
+        type: RSA
+        size: 2048
+        mode: "0600"
+
+    - name: Generate CSR
+      community.crypto.openssl_csr:
+        path: "{{ cert_csr_path }}"
+        privatekey_path: "{{ cert_key_path }}"
+        common_name: "{{ cert_common_name }}"
+        organization_name: "{{ cert_organization | default(omit, true) }}"
+        organizational_unit_name: "{{ cert_organizational_unit | default(omit, true) }}"
+        country_name: "{{ cert_country | default(omit, true) }}"
+        subject_alt_name: >-
+          {{
+            (cert_dns_names | default([cert_common_name]))
+            | map('regex_replace', '^(.*)$', 'DNS:\1')
+            | list
+          }}
+        mode: "0644"
+
+    - name: Start GlobalSign ACME DNS-01 order
+      community.crypto.acme_certificate:
+        account_key_src: "{{ acme_account_key }}"
+        account_email: "{{ acme_email }}"
+        acme_directory: "{{ acme_directory }}"
+        acme_version: 2
+        terms_agreed: true
+        challenge: dns-01
+        csr: "{{ cert_csr_path }}"
+        dest: "{{ cert_crt_path }}"
+        remaining_days: "{{ cert_remaining_days | int }}"
+      register: acme_challenge
+
+    - name: Publish DNS-01 TXT record in Route 53
+      amazon.aws.route53:
+        state: present
+        zone: "{{ dns_zone }}"
+        record: "{{ acme_challenge.challenge_data[item]['dns-01'].record }}"
+        type: TXT
+        ttl: 30
+        value: "\"{{ acme_challenge.challenge_data[item]['dns-01'].resource_value }}\""
+        overwrite: true
+        wait: true
+      loop: "{{ acme_challenge.challenge_data | default({}) | list }}"
+      when:
+        - acme_challenge is changed
+        - acme_challenge.challenge_data is defined
+
+    - name: Wait until the TXT record is visible
+      community.dns.wait_for_txt:
+        records:
+          - name: "{{ acme_challenge.challenge_data[item]['dns-01'].record }}"
+            values:
+              - "{{ acme_challenge.challenge_data[item]['dns-01'].resource_value }}"
+        mode: subset
+        timeout: 180
+      loop: "{{ acme_challenge.challenge_data | default({}) | list }}"
+      when:
+        - acme_challenge is changed
+        - acme_challenge.challenge_data is defined
+
+    - name: Complete the challenge and download the certificate
+      community.crypto.acme_certificate:
+        account_key_src: "{{ acme_account_key }}"
+        account_email: "{{ acme_email }}"
+        acme_directory: "{{ acme_directory }}"
+        acme_version: 2
+        terms_agreed: true
+        challenge: dns-01
+        csr: "{{ cert_csr_path }}"
+        dest: "{{ cert_crt_path }}"
+        fullchain_dest: "{{ cert_fullchain_path }}"
+        chain: "{{ cert_chain_path }}"
+        remaining_days: "{{ cert_remaining_days | int }}"
+        data: "{{ acme_challenge }}"
+      register: acme_result
+      until: acme_result is not failed
+      retries: 12
+      delay: 10
+      when: acme_challenge is changed
+
+    - name: Remove DNS-01 TXT record
+      amazon.aws.route53:
+        state: absent
+        zone: "{{ dns_zone }}"
+        record: "{{ acme_challenge.challenge_data[item]['dns-01'].record }}"
+        type: TXT
+        value: "\"{{ acme_challenge.challenge_data[item]['dns-01'].resource_value }}\""
+      loop: "{{ acme_challenge.challenge_data | default({}) | list }}"
+      when: acme_challenge.challenge_data is defined
+
+    - name: Summarize output files
+      ansible.builtin.debug:
+        msg:
+          - "account key (keep for renewal): {{ acme_account_key }}"
+          - "key: {{ cert_key_path }}"
+          - "cert: {{ cert_crt_path }}"
+          - "fullchain: {{ cert_fullchain_path }}"
+          - "Next: install fullchain + key with ansible/f5/install-signed-cert.yml"

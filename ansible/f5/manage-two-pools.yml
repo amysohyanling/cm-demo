@@ -1,0 +1,73 @@
+---
+# Manage 2 different F5 BIG-IP pools via AAP (REST API).
+#
+# Matches your diagram: AAP --> F5 BigIP (2 pools) over REST.
+#
+# Requirements:
+#   - Collection: f5networks.f5_modules
+#   - F5 management IP/hostname reachable from AAP EE
+#   - F5 user with permission to manage pools/members
+#
+# Example:
+#   ansible-playbook manage-two-pools.yml \
+#     -e f5_host=10.0.0.50 \
+#     -e f5_user=admin \
+#     -e f5_password=secret
+
+- name: Ensure two F5 pools exist with members
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    provider:
+      server: "{{ f5_host }}"
+      user: "{{ f5_user }}"
+      password: "{{ f5_password }}"
+      validate_certs: "{{ f5_validate_certs | default(false) }}"
+      server_port: "{{ f5_port | default(443) }}"
+
+  tasks:
+    - name: Validate F5 connection vars
+      ansible.builtin.assert:
+        that:
+          - f5_host is defined and (f5_host | length) > 0
+          - f5_user is defined and (f5_user | length) > 0
+          - f5_password is defined and (f5_password | length) > 0
+          - f5_pools is defined and (f5_pools | length) == 2
+        fail_msg: >-
+          Set f5_host, f5_user, f5_password, and exactly 2 entries in f5_pools.
+
+    - name: Create or update each pool
+      f5networks.f5_modules.bigip_pool:
+        provider: "{{ provider }}"
+        name: "{{ item.name }}"
+        partition: "{{ f5_partition | default('Common') }}"
+        description: "{{ item.description | default(omit) }}"
+        lb_method: "{{ item.lb_method | default('round-robin') }}"
+        monitor_type: single
+        monitors:
+          - "{{ item.monitor | default('/Common/http') }}"
+        state: present
+      loop: "{{ f5_pools }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Add members to each pool
+      f5networks.f5_modules.bigip_pool_member:
+        provider: "{{ provider }}"
+        pool: "{{ item.0.name }}"
+        partition: "{{ f5_partition | default('Common') }}"
+        host: "{{ item.1.host }}"
+        port: "{{ item.1.port }}"
+        state: present
+      loop: "{{ f5_pools | subelements('members') }}"
+      loop_control:
+        label: "{{ item.0.name }} <- {{ item.1.host }}:{{ item.1.port }}"
+
+    - name: Show configured pools
+      ansible.builtin.debug:
+        msg:
+          - "F5: {{ f5_host }}"
+          - "Pool 1: {{ f5_pools[0].name }} ({{ f5_pools[0].members | length }} members)"
+          - "Pool 2: {{ f5_pools[1].name }} ({{ f5_pools[1].members | length }} members)"

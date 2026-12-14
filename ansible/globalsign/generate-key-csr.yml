@@ -1,0 +1,114 @@
+---
+# Optional standalone key + CSR.
+# issue-certificate.yml already creates the key, CSR, and GlobalSign ACME order.
+#
+# Fits your AAP diagram:
+#   AAP generates key+CSR  ->  GlobalSign ACME signs it  ->  install on F5/VM
+#
+# Requirement:
+#   community.crypto collection in the execution environment
+#
+# Examples:
+#   # Generate on AAP execution host (good when cert will be pushed to F5)
+#   ansible-playbook generate-key-csr.yml \
+#     -e cert_common_name=app.example.com \
+#     -e cert_organization="Example Org" \
+#     -e cert_country=SG \
+#     -e '{"cert_dns_names":["app.example.com","www.app.example.com"]}'
+#
+#   # Generate on a managed VM over SSH
+#   ansible-playbook generate-key-csr.yml -i inventory \
+#     -e cert_common_name=app.example.com \
+#     --limit webservers
+
+- name: Generate private key and CSR
+  hosts: "{{ target_hosts | default('localhost') }}"
+  gather_facts: false
+
+  vars:
+    # Hostname that will appear on the certificate (usually F5 VIP / app DNS name)
+    # cert_common_name: "app.example.com"
+
+    # Optional subject fields (must later match Atlas validation policy)
+    cert_organization: ""
+    cert_organizational_unit: ""
+    cert_country: ""
+    cert_state: ""
+    cert_locality: ""
+    cert_email: ""
+
+    # SANs; defaults to common_name if not set
+    # cert_dns_names:
+    #   - app.example.com
+    #   - www.app.example.com
+
+    # Where files are written on the selected host
+    # localhost  -> usually AAP EE / controller workspace (then push to F5)
+    # VM host    -> files stay on the VM (SSH path in your diagram)
+    cert_output_dir: "{{ '/tmp/certs/' ~ (cert_common_name | default('issued')) if inventory_hostname == 'localhost' else '/etc/pki/tls/' ~ (cert_common_name | default('issued')) }}"
+    cert_basename: "{{ cert_common_name | default('issued') }}"
+    cert_key_path: "{{ cert_output_dir }}/{{ cert_basename }}.key"
+    cert_csr_path: "{{ cert_output_dir }}/{{ cert_basename }}.csr"
+    cert_key_size: 2048
+
+  tasks:
+    - name: Require certificate common name
+      ansible.builtin.assert:
+        that:
+          - cert_common_name is defined
+          - (cert_common_name | length) > 0
+        fail_msg: "Set cert_common_name (e.g. -e cert_common_name=app.example.com)"
+
+    - name: Ensure certificate output directory exists
+      ansible.builtin.file:
+        path: "{{ cert_output_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Generate RSA private key
+      community.crypto.openssl_privatekey:
+        path: "{{ cert_key_path }}"
+        size: "{{ cert_key_size }}"
+        type: RSA
+        mode: "0600"
+      # Private key stays on this host. Do not send it to GlobalSign.
+
+    - name: Generate CSR from private key
+      community.crypto.openssl_csr:
+        path: "{{ cert_csr_path }}"
+        privatekey_path: "{{ cert_key_path }}"
+        common_name: "{{ cert_common_name }}"
+        organization_name: "{{ cert_organization | default(omit, true) }}"
+        organizational_unit_name: "{{ cert_organizational_unit | default(omit, true) }}"
+        country_name: "{{ cert_country | default(omit, true) }}"
+        state_or_province_name: "{{ cert_state | default(omit, true) }}"
+        locality_name: "{{ cert_locality | default(omit, true) }}"
+        email_address: "{{ cert_email | default(omit, true) }}"
+        subject_alt_name: >-
+          {{
+            (cert_dns_names | default([cert_common_name]))
+            | map('regex_replace', '^(.*)$', 'DNS:\1')
+            | list
+          }}
+        mode: "0644"
+
+    - name: Read CSR contents (for next playbook / GlobalSign API step)
+      ansible.builtin.slurp:
+        src: "{{ cert_csr_path }}"
+      register: csr_slurp
+
+    - name: Show generated artifacts
+      ansible.builtin.debug:
+        msg:
+          - "host: {{ inventory_hostname }}"
+          - "private_key: {{ cert_key_path }}  (keep secret; for F5/VM install)"
+          - "csr: {{ cert_csr_path }}  (send to GlobalSign)"
+          - "cn: {{ cert_common_name }}"
+          - "sans: {{ cert_dns_names | default([cert_common_name]) }}"
+
+    - name: Expose CSR PEM as a fact for a follow-on GlobalSign play
+      ansible.builtin.set_fact:
+        generated_csr_pem: "{{ csr_slurp.content | b64decode }}"
+        generated_key_path: "{{ cert_key_path }}"
+        generated_csr_path: "{{ cert_csr_path }}"
+      no_log: true

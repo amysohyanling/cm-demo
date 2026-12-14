@@ -1,0 +1,10 @@
+.DS_Store
+.lb-ssh-setup/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.pem
+*.key
+!**/collections/**/*.key
+ansible/**/files/**
+!ansible/**/files/.gitkeep

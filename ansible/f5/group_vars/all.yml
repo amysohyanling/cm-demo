@@ -1,0 +1,49 @@
+---
+# F5 BIG-IP connection (store secrets in AAP Credentials in production)
+f5_host: "f5.example.com"
+f5_user: "admin"
+f5_password: "{{ lookup('env', 'F5_PASSWORD') }}"
+f5_validate_certs: false
+f5_port: 443
+
+# Partition (usually Common)
+f5_partition: Common
+
+# Two different pools from your diagram
+f5_pools:
+  - name: pool_app_https
+    description: "Application HTTPS pool"
+    lb_method: round-robin
+    monitor: "/Common/http"
+    members:
+      - host: "10.0.10.11"
+        port: 443
+      - host: "10.0.10.12"
+        port: 443
+
+  - name: pool_api_https
+    description: "API HTTPS pool"
+    lb_method: least-connections-member
+    monitor: "/Common/http"
+    members:
+      - host: "10.0.20.11"
+        port: 443
+      - host: "10.0.20.12"
+        port: 443
+
+# Signed cert files produced by globalsign/issue-certificate.yml (GlobalSign ACME)
+cert_name: "app.example.com"
+cert_key_path: "{{ playbook_dir }}/../globalsign/files/{{ cert_name }}/{{ cert_name }}.key"
+cert_crt_path: "{{ playbook_dir }}/../globalsign/files/{{ cert_name }}/{{ cert_name }}.crt"
+cert_chain_path: "{{ playbook_dir }}/../globalsign/files/{{ cert_name }}/{{ cert_name }}.fullchain.crt"
+
+# Install the same signed cert onto 2 VIP / pool paths
+# (one client-ssl profile + virtual server per pool)
+f5_ssl_targets:
+  - virtual_server: vs_app_https
+    pool: pool_app_https
+    ssl_profile: clientssl_app_https
+
+  - virtual_server: vs_api_https
+    pool: pool_api_https
+    ssl_profile: clientssl_api_https
