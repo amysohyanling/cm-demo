@@ -1,26 +1,21 @@
 ---
 # Issue a TLS certificate from GlobalSign Atlas over ACME.
 #
-# Same shape as obtain_acme_cert.yml in
-# https://github.com/yukshimizu/managing-certificate-lifecycle-acme
-# with Let's Encrypt replaced by GlobalSign:
+# Flow:
 #   account key -> acme_account (External Account Binding) -> CSR
-#   -> DNS-01 TXT in Route 53 -> signed cert
+#   -> DNS-01 TXT in Cloudflare -> signed cert
 #
-# Prerequisites (gather these before the first run):
-#   1. GlobalSign Atlas account with an API credential
-#   2. ACME MAC key from that credential (shown once; this is the EAB HMAC)
-#   3. Domain in a public Amazon Route 53 hosted zone you can write TXT records to
-#   4. AWS credentials that can change that zone (env or an AAP AWS credential)
-#   5. Execution environment with community.crypto, community.dns, amazon.aws
-#      (see requirements.yml). Python needs cryptography or openssl.
-#   6. For OV/EV products: an identity profile already created in Atlas
+# Prerequisites:
+#   1. GlobalSign Atlas API credential + ACME MAC key (EAB)
+#   2. External domain zone in Cloudflare (public DNS)
+#   3. Cloudflare API token with Zone.DNS Edit on that zone
+#   4. EE with community.crypto, community.dns, community.general
+#   5. OV/EV: identity profile already in Atlas
 #
 # Example:
-#   ansible-galaxy collection install -r requirements.yml
-#   export AWS_DEFAULT_REGION=ap-southeast-1
 #   export GLOBALSIGN_EAB_KID='your-atlas-api-key'
 #   export GLOBALSIGN_EAB_MAC_KEY='your-one-time-mac-key'
+#   export CLOUDFLARE_TOKEN='your-cloudflare-api-token'
 #   ansible-playbook issue-certificate.yml \
 #     -e cert_common_name=app.example.com \
 #     -e dns_zone=example.com \
@@ -42,9 +37,11 @@
     cert_chain_path: "{{ cert_output_dir }}/{{ cert_basename }}-intermediate.crt"
     cert_fullchain_path: "{{ cert_output_dir }}/{{ cert_basename }}.fullchain.crt"
     cert_remaining_days: 30
+    # Prefer explicit var; fall back to Cloudflare's env name used by the module
+    cloudflare_api_token: "{{ lookup('env', 'CLOUDFLARE_TOKEN') }}"
 
   tasks:
-    - name: Validate GlobalSign ACME inputs
+    - name: Validate GlobalSign ACME + Cloudflare inputs
       ansible.builtin.assert:
         that:
           - cert_common_name is defined and (cert_common_name | length) > 0
@@ -52,12 +49,12 @@
           - acme_email is defined and (acme_email | length) > 0
           - globalsign_eab_kid is defined and (globalsign_eab_kid | length) > 0
           - globalsign_eab_mac_key is defined and (globalsign_eab_mac_key | length) > 0
+          - cloudflare_api_token is defined and (cloudflare_api_token | length) > 0
           - cert_common_name is match('.*\\.' ~ (dns_zone | regex_escape) ~ '$') or cert_common_name == dns_zone
         fail_msg: >-
-          Set cert_common_name, dns_zone (Route 53 public zone), acme_email,
-          globalsign_eab_kid (Atlas API key), and globalsign_eab_mac_key
-          (ACME MAC from the Atlas API credential). cert_common_name must be
-          inside dns_zone.
+          Set cert_common_name, dns_zone (Cloudflare zone), acme_email,
+          globalsign_eab_kid, globalsign_eab_mac_key, and cloudflare_api_token
+          (or CLOUDFLARE_TOKEN). cert_common_name must be inside dns_zone.
 
     - name: Ensure certificate directories exist
       ansible.builtin.file:
@@ -126,20 +123,21 @@
         remaining_days: "{{ cert_remaining_days | int }}"
       register: acme_challenge
 
-    - name: Publish DNS-01 TXT record in Route 53
-      amazon.aws.route53:
-        state: present
+    - name: Publish DNS-01 TXT record in Cloudflare
+      community.general.cloudflare_dns:
+        api_token: "{{ cloudflare_api_token }}"
         zone: "{{ dns_zone }}"
-        record: "{{ acme_challenge.challenge_data[item]['dns-01'].record }}"
+        record: "{{ acme_challenge.challenge_data[item]['dns-01'].record | regex_replace('\\.' ~ (dns_zone | regex_escape) ~ '$', '') }}"
         type: TXT
-        ttl: 30
-        value: "\"{{ acme_challenge.challenge_data[item]['dns-01'].resource_value }}\""
-        overwrite: true
-        wait: true
+        ttl: 120
+        value: "{{ acme_challenge.challenge_data[item]['dns-01'].resource_value }}"
+        solo: true
+        state: present
       loop: "{{ acme_challenge.challenge_data | default({}) | list }}"
       when:
         - acme_challenge is changed
         - acme_challenge.challenge_data is defined
+      no_log: true
 
     - name: Wait until the TXT record is visible
       community.dns.wait_for_txt:
@@ -148,7 +146,7 @@
             values:
               - "{{ acme_challenge.challenge_data[item]['dns-01'].resource_value }}"
         mode: subset
-        timeout: 180
+        timeout: 300
       loop: "{{ acme_challenge.challenge_data | default({}) | list }}"
       when:
         - acme_challenge is changed
@@ -174,15 +172,17 @@
       delay: 10
       when: acme_challenge is changed
 
-    - name: Remove DNS-01 TXT record
-      amazon.aws.route53:
-        state: absent
+    - name: Remove DNS-01 TXT record from Cloudflare
+      community.general.cloudflare_dns:
+        api_token: "{{ cloudflare_api_token }}"
         zone: "{{ dns_zone }}"
-        record: "{{ acme_challenge.challenge_data[item]['dns-01'].record }}"
+        record: "{{ acme_challenge.challenge_data[item]['dns-01'].record | regex_replace('\\.' ~ (dns_zone | regex_escape) ~ '$', '') }}"
         type: TXT
-        value: "\"{{ acme_challenge.challenge_data[item]['dns-01'].resource_value }}\""
+        value: "{{ acme_challenge.challenge_data[item]['dns-01'].resource_value }}"
+        state: absent
       loop: "{{ acme_challenge.challenge_data | default({}) | list }}"
       when: acme_challenge.challenge_data is defined
+      no_log: true
 
     - name: Summarize output files
       ansible.builtin.debug:

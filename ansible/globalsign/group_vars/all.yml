@@ -1,7 +1,5 @@
 ---
-# GlobalSign Atlas ACME (replaces the Atlas REST / HVCA login flow).
-# Pattern follows yukshimizu/managing-certificate-lifecycle-acme, with
-# Let's Encrypt swapped for GlobalSign and External Account Binding added.
+# GlobalSign Atlas ACME + Cloudflare DNS-01.
 # In AAP, store secrets as Credentials / survey vars. Do not commit real values.
 
 # GlobalSign publishes this ACME directory (EMEA). Confirm with your Atlas account
@@ -14,10 +12,14 @@ acme_email: "admin@example.com"
 globalsign_eab_kid: "{{ lookup('env', 'GLOBALSIGN_EAB_KID') }}"
 globalsign_eab_mac_key: "{{ lookup('env', 'GLOBALSIGN_EAB_MAC_KEY') }}"
 
+# Cloudflare API token (Zone.DNS Edit on the public zone).
+# community.general.cloudflare_dns also accepts env CLOUDFLARE_TOKEN.
+cloudflare_api_token: "{{ lookup('env', 'CLOUDFLARE_TOKEN') }}"
+
 # ACME account key (created by the playbook on first run; keep it for renewals)
 acme_account_key: "{{ playbook_dir }}/files/acme-account.key"
 
-# Certificate identity
+# Certificate identity (must exist as public DNS in Cloudflare, pointing at F5)
 cert_common_name: "app.example.com"
 cert_organization: "Example Org"
 cert_organizational_unit: "Dev"
@@ -25,7 +27,7 @@ cert_country: "SG"
 cert_dns_names:
   - "app.example.com"
 
-# Public Route 53 zone that contains cert_common_name (DNS-01 challenge)
+# Cloudflare zone that contains cert_common_name (external / public DNS)
 dns_zone: "example.com"
 
 # Renew when fewer than this many days remain
