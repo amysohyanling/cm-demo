@@ -1,5 +1,10 @@
 # Cert Management EE
-# Collections: community.crypto, community.dns, community.general, f5networks.f5_modules
+# Collections:
+#   - community.crypto          (key, CSR, ACME)
+#   - community.dns             (wait for DNS-01 TXT)
+#   - community.general         (Cloudflare DNS)
+#   - hashicorp.vault           (certified Vault KV2)
+#   - f5networks.f5_modules     (F5 SSL / VS)
 #
 # Built on the AAP host from Hub's ee-supported-rhel9, then registered as:
 #   Name:  Cert Management EE
@@ -11,6 +16,7 @@ RUN ansible-galaxy collection install \
       community.crypto \
       community.dns \
       community.general \
+      hashicorp.vault \
       f5networks.f5_modules \
       -p /usr/share/ansible/collections \
     && chmod -R a+rX /usr/share/ansible/collections

@@ -1,0 +1,97 @@
+---
+# Part A helper: store private key / CSR / issued cert in HashiCorp Vault KV2.
+# Uses certified collection: hashicorp.vault
+#
+# Typical order (customer slide):
+#   1) generate-key-csr.yml  (or issue-certificate.yml)
+#   2) store-cert-material.yml   <- this playbook
+#   3) later: retrieve-and-install-f5.yml
+#
+# AAP: attach Vault credential (VAULT_TOKEN or AppRole env injectors).
+#
+# Example:
+#   export VAULT_ADDR=https://vault.example.com:8200
+#   export VAULT_TOKEN=hvs.xxx
+#   ansible-playbook store-cert-material.yml \
+#     -e cert_common_name=aap.aba.com \
+#     -e cert_key_path=/path/to/aap.aba.com.key \
+#     -e cert_csr_path=/path/to/aap.aba.com.csr \
+#     -e cert_crt_path=/path/to/aap.aba.com.crt \
+#     -e cert_fullchain_path=/path/to/aap.aba.com.fullchain.crt
+
+- name: Store certificate material in HashiCorp Vault
+  hosts: localhost
+  connection: local
+  gather_facts: true
+
+  vars:
+    vault_addr: "{{ lookup('env', 'VAULT_ADDR') | default('https://vault.example.com:8200', true) }}"
+    vault_namespace: "admin"
+    vault_mount: "secret"
+    vault_cert_path: "certs/{{ cert_common_name }}"
+
+  tasks:
+    - name: Validate required inputs
+      ansible.builtin.assert:
+        that:
+          - vault_addr is defined and (vault_addr | length) > 0
+          - cert_common_name is defined and (cert_common_name | length) > 0
+          - cert_key_path is defined and (cert_key_path | length) > 0
+        fail_msg: >-
+          Set vault_addr (or VAULT_ADDR), cert_common_name, and cert_key_path.
+          Attach an AAP Vault credential so VAULT_TOKEN or AppRole env vars are set.
+
+    - name: Read private key PEM
+      ansible.builtin.slurp:
+        src: "{{ cert_key_path }}"
+      register: key_slurp
+      no_log: true
+
+    - name: Read CSR PEM when present
+      ansible.builtin.slurp:
+        src: "{{ cert_csr_path }}"
+      register: csr_slurp
+      when: cert_csr_path is defined and (cert_csr_path | length) > 0
+      failed_when: false
+      no_log: true
+
+    - name: Read leaf certificate PEM when present
+      ansible.builtin.slurp:
+        src: "{{ cert_crt_path }}"
+      register: crt_slurp
+      when: cert_crt_path is defined and (cert_crt_path | length) > 0
+      failed_when: false
+      no_log: true
+
+    - name: Read full chain PEM when present
+      ansible.builtin.slurp:
+        src: "{{ cert_fullchain_path }}"
+      register: fullchain_slurp
+      when: cert_fullchain_path is defined and (cert_fullchain_path | length) > 0
+      failed_when: false
+      no_log: true
+
+    - name: Build Vault KV2 payload
+      ansible.builtin.set_fact:
+        vault_secret_data:
+          common_name: "{{ cert_common_name }}"
+          privkey_pem: "{{ key_slurp.content | b64decode }}"
+          csr_pem: "{{ (csr_slurp.content | b64decode) if (csr_slurp.content is defined) else '' }}"
+          leaf_pem: "{{ (crt_slurp.content | b64decode) if (crt_slurp.content is defined) else '' }}"
+          fullchain_pem: "{{ (fullchain_slurp.content | b64decode) if (fullchain_slurp.content is defined) else '' }}"
+          stored_at: "{{ ansible_date_time.iso8601 }}"
+      no_log: true
+
+    - name: Write certificate material to Vault KV2
+      hashicorp.vault.kv2_secret:
+        url: "{{ vault_addr }}"
+        namespace: "{{ vault_namespace }}"
+        engine_mount_point: "{{ vault_mount }}"
+        path: "{{ vault_cert_path }}"
+        state: present
+        data: "{{ vault_secret_data }}"
+      no_log: true
+
+    - name: Show Vault path written
+      ansible.builtin.debug:
+        msg: "Stored cert material at {{ vault_mount }}/data/{{ vault_cert_path }} on {{ vault_addr }}"

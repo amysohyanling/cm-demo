@@ -1,0 +1,16 @@
+---
+# HashiCorp Vault (certified hashicorp.vault collection).
+# In AAP: create a Credential Type that injects VAULT_TOKEN
+# (or VAULT_APPROLE_ROLE_ID / VAULT_APPROLE_SECRET_ID) per RH docs.
+# Do not commit real tokens.
+
+vault_addr: "{{ lookup('env', 'VAULT_ADDR') | default('https://vault.example.com:8200', true) }}"
+vault_namespace: "admin"
+vault_mount: "secret"
+# KV2 path under the mount, e.g. secret/data/certs/aap.aba.com -> path: certs/aap.aba.com
+vault_cert_path: "certs/{{ cert_common_name | default('app.example.com') }}"
+
+# Auth: prefer AAP credential env injection. Token fallback for local tests only.
+# vault_token: "{{ lookup('env', 'VAULT_TOKEN') }}"
+
+cert_common_name: "aap.aba.com"

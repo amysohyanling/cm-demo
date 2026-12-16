@@ -3,3 +3,4 @@ collections:
   - name: community.crypto
   - name: community.dns
   - name: community.general
+  - name: hashicorp.vault

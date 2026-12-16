@@ -31,8 +31,8 @@ f5_pools:
       - host: "10.0.20.12"
         port: 443
 
-# Signed cert files produced by globalsign/issue-certificate.yml (GlobalSign ACME)
-cert_name: "app.example.com"
+# Signed cert files from globalsign/issue-certificate.yml or vault/retrieve-and-install-f5.yml
+cert_name: "aap.aba.com"
 cert_key_path: "{{ playbook_dir }}/../globalsign/files/{{ cert_name }}/{{ cert_name }}.key"
 cert_crt_path: "{{ playbook_dir }}/../globalsign/files/{{ cert_name }}/{{ cert_name }}.crt"
 cert_chain_path: "{{ playbook_dir }}/../globalsign/files/{{ cert_name }}/{{ cert_name }}.fullchain.crt"

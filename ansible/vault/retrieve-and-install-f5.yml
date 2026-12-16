@@ -1,0 +1,151 @@
+---
+# Part B: retrieve cert/key/chain from HashiCorp Vault and install on F5.
+# Matches customer slide step 4 + F5 SSL termination.
+#
+# Requirements:
+#   - hashicorp.vault (certified)
+#   - f5networks.f5_modules
+#   - AAP Vault credential (VAULT_TOKEN or AppRole)
+#   - F5 credentials
+#
+# Example:
+#   export VAULT_ADDR=https://vault.example.com:8200
+#   export VAULT_TOKEN=hvs.xxx
+#   export F5_PASSWORD=secret
+#   ansible-playbook retrieve-and-install-f5.yml \
+#     -e cert_common_name=aap.aba.com \
+#     -e f5_host=10.0.0.50 \
+#     -e f5_user=admin
+
+- name: Retrieve cert material from Vault and install on F5
+  hosts: localhost
+  connection: local
+  gather_facts: true
+
+  vars:
+    vault_addr: "{{ lookup('env', 'VAULT_ADDR') | default('https://vault.example.com:8200', true) }}"
+    vault_namespace: "admin"
+    vault_mount: "secret"
+    vault_cert_path: "certs/{{ cert_common_name }}"
+
+    staging_dir: "{{ playbook_dir }}/../globalsign/files/{{ cert_common_name }}"
+    cert_key_path: "{{ staging_dir }}/{{ cert_common_name }}.key"
+    cert_crt_path: "{{ staging_dir }}/{{ cert_common_name }}.crt"
+    cert_fullchain_path: "{{ staging_dir }}/{{ cert_common_name }}.fullchain.crt"
+    cert_chain_path: "{{ cert_fullchain_path }}"
+
+    provider:
+      server: "{{ f5_host }}"
+      user: "{{ f5_user }}"
+      password: "{{ f5_password | default(lookup('env', 'F5_PASSWORD')) }}"
+      validate_certs: "{{ f5_validate_certs | default(false) }}"
+      server_port: "{{ f5_port | default(443) }}"
+
+    f5_cert_name: "{{ cert_name | default(cert_common_name) }}"
+    f5_key_name: "{{ f5_cert_name }}"
+    f5_chain_name: "{{ f5_cert_name }}-chain"
+
+    # Override in group_vars / extra vars for your VIP + client-ssl profile
+    f5_ssl_targets: "{{ f5_ssl_targets | default([]) }}"
+
+  tasks:
+    - name: Validate inputs
+      ansible.builtin.assert:
+        that:
+          - cert_common_name is defined and (cert_common_name | length) > 0
+          - vault_addr is defined and (vault_addr | length) > 0
+          - f5_host is defined and (f5_host | length) > 0
+          - f5_user is defined and (f5_user | length) > 0
+          - (f5_password | default(lookup('env', 'F5_PASSWORD')) | length) > 0
+          - f5_ssl_targets is defined and (f5_ssl_targets | length) > 0
+        fail_msg: >-
+          Set cert_common_name, vault_addr, f5_host, f5_user, f5_password,
+          and f5_ssl_targets (list of virtual_server / ssl_profile).
+
+    - name: Read certificate material from Vault KV2
+      hashicorp.vault.kv2_secret_info:
+        url: "{{ vault_addr }}"
+        namespace: "{{ vault_namespace }}"
+        engine_mount_point: "{{ vault_mount }}"
+        path: "{{ vault_cert_path }}"
+      register: vault_cert
+      no_log: true
+
+    - name: Ensure staging directory exists
+      ansible.builtin.file:
+        path: "{{ staging_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Write private key from Vault
+      ansible.builtin.copy:
+        dest: "{{ cert_key_path }}"
+        content: "{{ vault_cert.data.data.privkey_pem }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Write leaf certificate from Vault
+      ansible.builtin.copy:
+        dest: "{{ cert_crt_path }}"
+        content: "{{ vault_cert.data.data.leaf_pem }}"
+        mode: "0644"
+      when: (vault_cert.data.data.leaf_pem | default('') | length) > 0
+      no_log: true
+
+    - name: Write full chain from Vault
+      ansible.builtin.copy:
+        dest: "{{ cert_fullchain_path }}"
+        content: "{{ vault_cert.data.data.fullchain_pem | default(vault_cert.data.data.leaf_pem) }}"
+        mode: "0644"
+      no_log: true
+
+    - name: Import private key to F5
+      f5networks.f5_modules.bigip_ssl_key:
+        provider: "{{ provider }}"
+        name: "{{ f5_key_name }}"
+        content: "{{ lookup('file', cert_key_path) }}"
+        state: present
+      no_log: true
+
+    - name: Import leaf certificate to F5
+      f5networks.f5_modules.bigip_ssl_certificate:
+        provider: "{{ provider }}"
+        name: "{{ f5_cert_name }}"
+        content: "{{ lookup('file', cert_crt_path) }}"
+        state: present
+      when: (vault_cert.data.data.leaf_pem | default('') | length) > 0
+
+    - name: Import certificate chain to F5
+      f5networks.f5_modules.bigip_ssl_certificate:
+        provider: "{{ provider }}"
+        name: "{{ f5_chain_name }}"
+        content: "{{ lookup('file', cert_fullchain_path) }}"
+        state: present
+
+    - name: Update client-ssl profile Certificate Key Chain
+      f5networks.f5_modules.bigip_profile_client_ssl:
+        provider: "{{ provider }}"
+        name: "{{ item.ssl_profile }}"
+        cert_key_chain:
+          - cert: "{{ f5_cert_name }}"
+            key: "{{ f5_key_name }}"
+            chain: "{{ f5_chain_name }}"
+        state: present
+      loop: "{{ f5_ssl_targets }}"
+
+    - name: Ensure virtual server uses the client-ssl profile
+      f5networks.f5_modules.bigip_virtual_server:
+        provider: "{{ provider }}"
+        name: "{{ item.virtual_server }}"
+        profiles:
+          - name: "{{ item.ssl_profile }}"
+            context: clientside
+        state: present
+      loop: "{{ f5_ssl_targets }}"
+
+    - name: Summarize
+      ansible.builtin.debug:
+        msg:
+          - "Vault path: {{ vault_mount }}/data/{{ vault_cert_path }}"
+          - "F5 cert/key: {{ f5_cert_name }}"
+          - "Profiles updated: {{ f5_ssl_targets | map(attribute='ssl_profile') | list }}"

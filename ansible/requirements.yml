@@ -1,0 +1,9 @@
+---
+# Collections for Cert Management EE / local galaxy install.
+# Prefer certified hashicorp.vault over community.hashi_vault.
+collections:
+  - name: community.crypto
+  - name: community.dns
+  - name: community.general
+  - name: hashicorp.vault
+  - name: f5networks.f5_modules
